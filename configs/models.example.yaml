@@ -1,0 +1,48 @@
+# 模型与运行参数配置模板
+# 实际实验时可复制为 configs/models.yaml 按本地环境调整
+
+small_models:
+  - name: qwen2.5-coder-7b
+    model: qwen2.5-coder:7b
+    role: small
+    base_url_env: LOCAL_BASE_URL
+    api_key_env: LOCAL_API_KEY
+    default_base_url: http://localhost:11434/v1
+    default_api_key: ollama
+    temperature: 0.2
+    max_tokens: 1024
+
+  - name: deepseek-coder-6.7b
+    model: deepseek-coder:6.7b
+    role: small
+    base_url_env: LOCAL_BASE_URL
+    api_key_env: LOCAL_API_KEY
+    default_base_url: http://localhost:11434/v1
+    default_api_key: ollama
+    temperature: 0.4
+    max_tokens: 1024
+
+  - name: llama3.1-8b
+    model: llama3.1:8b
+    role: small
+    base_url_env: LOCAL_BASE_URL
+    api_key_env: LOCAL_API_KEY
+    default_base_url: http://localhost:11434/v1
+    default_api_key: ollama
+    temperature: 0.4
+    max_tokens: 1024
+
+frontier_judge:
+  name: frontier-judge
+  model: gpt-4o
+  role: frontier
+  base_url_env: FRONTIER_BASE_URL
+  api_key_env: FRONTIER_API_KEY
+  default_base_url: https://api.openai.com/v1
+  default_api_key: ""
+  temperature: 0.0
+  max_tokens: 1024
+
+runtime:
+  max_workers: 3
+  test_timeout_sec: 5.0
