@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import random
+import re
+import time
 from typing import Any
+
+_STARTER_BLOCK_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -12,7 +17,7 @@ class ModelConfig:
     base_url: str
     api_key: str
     temperature: float = 0.2
-    max_tokens: int = 1024
+    max_tokens: int = 1536
 
 
 @dataclass(frozen=True)
@@ -24,9 +29,23 @@ class LLMResponse:
     model_name: str
     role: str
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LLMResponse:
+        return cls(
+            content=str(data["content"]),
+            prompt_tokens=int(data["prompt_tokens"]),
+            completion_tokens=int(data["completion_tokens"]),
+            total_tokens=int(data["total_tokens"]),
+            model_name=str(data["model_name"]),
+            role=str(data["role"]),
+        )
+
 
 def summarize_usage(responses: list[LLMResponse]) -> dict[str, int | float]:
-    """按模型角色（本地小模型 vs 前沿模型）汇总精确 Token 消耗。"""
+    """按模型角色（小模型 vs 前沿模型）汇总精确 Token 消耗。"""
     small_prompt = sum(r.prompt_tokens for r in responses if r.role == "small")
     small_completion = sum(r.completion_tokens for r in responses if r.role == "small")
     frontier_prompt = sum(r.prompt_tokens for r in responses if r.role == "frontier")
@@ -50,12 +69,38 @@ def summarize_usage(responses: list[LLMResponse]) -> dict[str, int | float]:
     }
 
 
-class LLMClient:
-    """极简 OpenAI 兼容客户端，统一对接本地 Ollama 与云端 API，支持离线 Mock 测试。"""
+def _is_retryable_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    if name in {
+        "RateLimitError",
+        "APITimeoutError",
+        "APIConnectionError",
+        "InternalServerError",
+        "TimeoutError",
+        "ConnectionError",
+    }:
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (status_code == 429 or status_code >= 500):
+        return True
+    return False
 
-    def __init__(self, config: ModelConfig, mock: bool = False) -> None:
+
+class LLMClient:
+    """极简 OpenAI 兼容客户端，支持云端 API / 本地 Ollama、指数退避重试与离线 Mock 测试。"""
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        mock: bool = False,
+        timeout_sec: float = 120.0,
+        max_retries: int = 3,
+        retry_backoff_sec: float = 2.0,
+    ) -> None:
         self.config = config
         self.mock = mock
+        self.max_retries = max(0, max_retries)
+        self.retry_backoff_sec = max(0.5, retry_backoff_sec)
         self._client: Any = None
 
         if not self.mock:
@@ -72,6 +117,8 @@ class LLMClient:
             self._client = OpenAI(
                 base_url=self.config.base_url,
                 api_key=self.config.api_key,
+                timeout=timeout_sec,
+                max_retries=0,
             )
 
     def chat(
@@ -83,27 +130,43 @@ class LLMClient:
         if self.mock:
             return self._mock_chat(messages, stage=stage)
 
-        resp = self._client.chat.completions.create(
-            model=self.config.model,
-            messages=messages,
-            temperature=self.config.temperature,
-            max_tokens=self.config.max_tokens,
-        )
-        content = resp.choices[0].message.content or ""
-        usage = resp.usage
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        total_tokens = int(
-            getattr(usage, "total_tokens", 0) or (prompt_tokens + completion_tokens)
-        )
-        return LLMResponse(
-            content=content,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            model_name=self.config.name,
-            role=self.config.role,
-        )
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = self._client.chat.completions.create(
+                    model=self.config.model,
+                    messages=messages,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                )
+                content = resp.choices[0].message.content or ""
+                usage = resp.usage
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                total_tokens = int(
+                    getattr(usage, "total_tokens", 0) or (prompt_tokens + completion_tokens)
+                )
+                return LLMResponse(
+                    content=content,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    model_name=self.config.name,
+                    role=self.config.role,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.max_retries or not _is_retryable_error(exc):
+                    raise
+                delay = self.retry_backoff_sec * (2**attempt) + random.uniform(0.0, 0.5)
+                print(
+                    f"  [retry {attempt + 1}/{self.max_retries}] {self.config.name} "
+                    f"encountered {type(exc).__name__}, sleeping {delay:.1f}s..."
+                )
+                time.sleep(delay)
+
+        assert last_exc is not None
+        raise last_exc
 
     def _mock_chat(
         self,
@@ -111,7 +174,7 @@ class LLMClient:
         *,
         stage: str,
     ) -> LLMResponse:
-        """离线确定性桩响应：用于验证流水线调度、投票解析、裁判收口与子进程单测执行。"""
+        """离线确定性桩响应：用于验证流水线调度、投票解析、裁判收口、缓存与单测执行。"""
         joined = "\n".join(m.get("content", "") for m in messages)
 
         if stage == "vote":
@@ -134,6 +197,7 @@ class LLMClient:
 
     def _mock_draft_response(self, prompt_text: str) -> str:
         is_first_worker = "qwen" in self.config.name.lower()
+        is_frontier = self.config.role == "frontier"
 
         if "def merge_intervals" in prompt_text:
             return (
@@ -153,7 +217,7 @@ class LLMClient:
             )
 
         if "def longest_k_distinct" in prompt_text:
-            if is_first_worker:
+            if is_first_worker and not is_frontier:
                 # 模拟小模型遗漏 k == 0 / 空串边界但能通过公开样例的情况
                 return (
                     "```python\n"
@@ -195,7 +259,7 @@ class LLMClient:
             )
 
         if "def eval_rpn" in prompt_text:
-            # 模拟多个小模型集体将向零截断误写为 Python 向下取整 // 的典型跑偏现象
+            div_expr = "int(a / b)" if is_frontier else "a // b"
             return (
                 "```python\n"
                 "def eval_rpn(tokens: list[str]) -> int:\n"
@@ -210,14 +274,24 @@ class LLMClient:
                 "            elif tok == '*':\n"
                 "                stack.append(a * b)\n"
                 "            else:\n"
-                "                stack.append(a // b)\n"
+                f"                stack.append({div_expr})\n"
                 "        else:\n"
                 "            stack.append(int(tok))\n"
                 "    return stack[0]\n"
                 "```"
             )
 
-        # 任意自定义题目的兜底桩代码
+        # 兼容 LiveCodeBench (`class Solution:`) 题目的离线桩代码
+        starter_blocks = _STARTER_BLOCK_RE.findall(prompt_text)
+        if starter_blocks and "class Solution:" in starter_blocks[-1]:
+            starter = starter_blocks[-1].rstrip()
+            return f"```python\n{starter}\n        return None\n```"
+
+        # 兼容 HumanEval 及任意自定义题目的离线桩代码
+        user_only = prompt_text.split("请保持原函数名", 1)[-1]
+        def_idx = user_only.find("def ")
+        if def_idx != -1:
+            return f"```python\n{user_only[def_idx:].rstrip()}\n    return None\n```"
         return f"```python\n{prompt_text.rstrip()}\n    return None\n```"
 
     def _mock_judge_response(self, judge_prompt: str) -> str:
