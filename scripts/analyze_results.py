@@ -10,6 +10,7 @@ PIPELINE_ORDER = (
     "single_small",
     "multi_small_vote",
     "hetero_judge",
+    "hetero_gated",
     "single_frontier",
 )
 
@@ -60,17 +61,24 @@ def summarize_run(path: Path) -> dict[str, Any]:
     frontier_total = frontier_prompt + frontier_comp
     grand_total = small_total + frontier_total
 
-    # Oracle Pass@K 与小模型附和失误统计
+    total_cost_usd = sum(float(r["usage"].get("total_cost_usd", 0.0)) for r in rows)
+    frontier_cost_usd = sum(float(r["usage"].get("frontier_cost_usd", 0.0)) for r in rows)
+
     oracle_rows = [r for r in rows if "oracle_passed" in r.get("trace", {})]
     oracle_passed = sum(1 for r in oracle_rows if r["trace"]["oracle_passed"])
     solvable_rows = [r for r in oracle_rows if r["trace"]["oracle_passed"]]
     unsolvable_rows = [r for r in oracle_rows if not r["trace"]["oracle_passed"]]
 
-    # 候选池至少有一条正解时，最终路线仍失败的比例（对 multi_small_vote 即附和/误选失误率）
     solvable_lost = sum(1 for r in solvable_rows if not r.get("passed"))
     solvable_kept = sum(1 for r in solvable_rows if r.get("passed"))
-    # 候选池全错时，最终路线成功翻盘的比例（对 hetero_judge 即 PATCH 补救率）
     unsolvable_rescued = sum(1 for r in unsolvable_rows if r.get("passed"))
+
+    sent_counts = [
+        int(r["trace"]["num_sent_to_judge"])
+        for r in rows
+        if "num_sent_to_judge" in r.get("trace", {})
+    ]
+    avg_sent_to_judge = (sum(sent_counts) / len(sent_counts)) if sent_counts else None
 
     decision_counts = Counter(
         r["trace"].get("judge_decision_type")
@@ -102,6 +110,8 @@ def summarize_run(path: Path) -> dict[str, Any]:
         "frontier_avg_completion": frontier_comp / n,
         "frontier_avg_tokens": frontier_total / n,
         "frontier_token_ratio": (frontier_total / grand_total) if grand_total > 0 else 0.0,
+        "cost_per_100_usd": (total_cost_usd / n) * 100.0,
+        "frontier_cost_per_100_usd": (frontier_cost_usd / n) * 100.0,
         "oracle_total": len(oracle_rows),
         "oracle_passed": oracle_passed,
         "solvable_count": len(solvable_rows),
@@ -109,6 +119,7 @@ def summarize_run(path: Path) -> dict[str, Any]:
         "solvable_lost": solvable_lost,
         "unsolvable_count": len(unsolvable_rows),
         "unsolvable_rescued": unsolvable_rescued,
+        "avg_sent_to_judge": avg_sent_to_judge,
         "decision_counts": dict(decision_counts),
         "error_counts": dict(error_counts),
         "by_bucket": dict(by_bucket),
@@ -123,14 +134,22 @@ def render_report(summaries: list[dict[str, Any]]) -> str:
     frontier_baseline = next(
         (s for s in summaries if s["pipeline"] == "single_frontier"), None
     )
+    has_cost = any(s["cost_per_100_usd"] > 0 for s in summaries)
 
     sec = 1
     lines.append(f"## {sec}. 主指标对比表\n")
     sec += 1
-    lines.append(
-        "| 实验路线 | 题量 | Pass@1 | Oracle Pass@K | 小模型 Tokens/题 | 前沿 Tokens/题 (In/Out) | 前沿 Token 占比 | 较单前沿输出节省 |"
-    )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+
+    if has_cost:
+        lines.append(
+            "| 实验路线 | 题量 | Pass@1 | Oracle Pass@K | 小模型 Tokens/题 | 前沿 Tokens/题 (In/Out) | 前沿 Token 占比 | 估算费用/100题 | 较单前沿费用节省 |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    else:
+        lines.append(
+            "| 实验路线 | 题量 | Pass@1 | Oracle Pass@K | 小模型 Tokens/题 | 前沿 Tokens/题 (In/Out) | 前沿 Token 占比 | 较单前沿输出节省 |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
     for s in summaries:
         oracle_str = (
@@ -142,27 +161,43 @@ def render_report(summaries: list[dict[str, Any]]) -> str:
             f"{s['frontier_avg_tokens']:.0f} "
             f"({s['frontier_avg_prompt']:.0f}/{s['frontier_avg_completion']:.0f})"
         )
-        if (
-            frontier_baseline is not None
-            and frontier_baseline["frontier_avg_completion"] > 0
-            and s["pipeline"] != "single_frontier"
-        ):
-            comp_saving = (
-                1.0
-                - s["frontier_avg_completion"]
-                / frontier_baseline["frontier_avg_completion"]
+
+        if has_cost:
+            cost_str = f"${s['cost_per_100_usd']:.3f}"
+            if (
+                frontier_baseline is not None
+                and frontier_baseline["cost_per_100_usd"] > 0
+                and s["pipeline"] != "single_frontier"
+            ):
+                saving = 1.0 - s["cost_per_100_usd"] / frontier_baseline["cost_per_100_usd"]
+                saving_str = f"{saving:+.1%}"
+            else:
+                saving_str = "-"
+            lines.append(
+                f"| `{s['pipeline']}` | {s['n']} | {s['pass_at_1']:.2%} ({s['passed']}/{s['n']}) | "
+                f"{oracle_str} | {s['small_avg_tokens']:.0f} | {frontier_io} | "
+                f"{s['frontier_token_ratio']:.1%} | {cost_str} | {saving_str} |"
             )
-            saving_str = f"{comp_saving:+.1%}"
         else:
-            saving_str = "-"
+            if (
+                frontier_baseline is not None
+                and frontier_baseline["frontier_avg_completion"] > 0
+                and s["pipeline"] != "single_frontier"
+            ):
+                comp_saving = (
+                    1.0
+                    - s["frontier_avg_completion"]
+                    / frontier_baseline["frontier_avg_completion"]
+                )
+                saving_str = f"{comp_saving:+.1%}"
+            else:
+                saving_str = "-"
+            lines.append(
+                f"| `{s['pipeline']}` | {s['n']} | {s['pass_at_1']:.2%} ({s['passed']}/{s['n']}) | "
+                f"{oracle_str} | {s['small_avg_tokens']:.0f} | {frontier_io} | "
+                f"{s['frontier_token_ratio']:.1%} | {saving_str} |"
+            )
 
-        lines.append(
-            f"| `{s['pipeline']}` | {s['n']} | {s['pass_at_1']:.2%} ({s['passed']}/{s['n']}) | "
-            f"{oracle_str} | {s['small_avg_tokens']:.0f} | {frontier_io} | "
-            f"{s['frontier_token_ratio']:.1%} | {saving_str} |"
-        )
-
-    # 分数据源/难度子表
     all_buckets = sorted({b for s in summaries for b in s["by_bucket"]})
     if len(all_buckets) > 1:
         lines.append(f"\n## {sec}. 按数据来源与难度分层 Pass@1\n")
@@ -183,7 +218,6 @@ def render_report(summaries: list[dict[str, Any]]) -> str:
                     cells.append("-")
             lines.append(f"| `{s['pipeline']}` | " + " | ".join(cells) + " |")
 
-    # 机制归因诊断
     lines.append(f"\n## {sec}. 协作机制诊断与错因分布\n")
     for s in summaries:
         diag_parts: list[str] = []
@@ -194,11 +228,13 @@ def render_report(summaries: list[dict[str, Any]]) -> str:
                 f"候选含正解保留率 {keep_rate:.1%} ({s['solvable_kept']}/{s['solvable_count']}), "
                 f"误选/附和失误率 {loss_rate:.1%} ({s['solvable_lost']}/{s['solvable_count']})"
             )
-        if s["unsolvable_count"] > 0 and s["pipeline"] == "hetero_judge":
+        if s["unsolvable_count"] > 0 and s["pipeline"] in {"hetero_judge", "hetero_gated"}:
             rescue_rate = s["unsolvable_rescued"] / s["unsolvable_count"]
             diag_parts.append(
                 f"全错题修补翻盘率 {rescue_rate:.1%} ({s['unsolvable_rescued']}/{s['unsolvable_count']})"
             )
+        if s["avg_sent_to_judge"] is not None:
+            diag_parts.append(f"平均送审草稿数 {s['avg_sent_to_judge']:.2f}")
         if s["decision_counts"]:
             dec_str = ", ".join(f"{k}={v}" for k, v in sorted(s["decision_counts"].items()))
             diag_parts.append(f"裁判决策分布: {dec_str}")
@@ -217,7 +253,7 @@ def render_report(summaries: list[dict[str, Any]]) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="汇总评测 JSONL 结果，输出 Pass@1、Token 占比及小模型附和失误归因报告"
+        description="汇总评测 JSONL 结果，输出 Pass@1、费用估算及小模型附和失误归因报告"
     )
     parser.add_argument(
         "files",

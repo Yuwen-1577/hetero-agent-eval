@@ -18,6 +18,8 @@ class ModelConfig:
     api_key: str
     temperature: float = 0.2
     max_tokens: int = 1536
+    input_price_per_1m: float = 0.0   # USD per 1M prompt tokens (optional)
+    output_price_per_1m: float = 0.0  # USD per 1M completion tokens (optional)
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class LLMResponse:
     total_tokens: int
     model_name: str
     role: str
+    cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -41,11 +44,24 @@ class LLMResponse:
             total_tokens=int(data["total_tokens"]),
             model_name=str(data["model_name"]),
             role=str(data["role"]),
+            cost_usd=float(data.get("cost_usd", 0.0)),
         )
 
 
+def compute_call_cost_usd(
+    prompt_tokens: int,
+    completion_tokens: int,
+    config: ModelConfig,
+) -> float:
+    cost = (
+        (prompt_tokens / 1_000_000.0) * config.input_price_per_1m
+        + (completion_tokens / 1_000_000.0) * config.output_price_per_1m
+    )
+    return round(cost, 8)
+
+
 def summarize_usage(responses: list[LLMResponse]) -> dict[str, int | float]:
-    """按模型角色（小模型 vs 前沿模型）汇总精确 Token 消耗。"""
+    """按模型角色（小模型 vs 前沿模型）汇总精确 Token 消耗与估算费用。"""
     small_prompt = sum(r.prompt_tokens for r in responses if r.role == "small")
     small_completion = sum(r.completion_tokens for r in responses if r.role == "small")
     frontier_prompt = sum(r.prompt_tokens for r in responses if r.role == "frontier")
@@ -55,6 +71,10 @@ def summarize_usage(responses: list[LLMResponse]) -> dict[str, int | float]:
     frontier_total = frontier_prompt + frontier_completion
     total = small_total + frontier_total
     frontier_ratio = round(frontier_total / total, 4) if total > 0 else 0.0
+
+    small_cost = sum(r.cost_usd for r in responses if r.role == "small")
+    frontier_cost = sum(r.cost_usd for r in responses if r.role == "frontier")
+    total_cost = small_cost + frontier_cost
 
     return {
         "num_calls": len(responses),
@@ -66,6 +86,9 @@ def summarize_usage(responses: list[LLMResponse]) -> dict[str, int | float]:
         "frontier_total_tokens": frontier_total,
         "total_tokens": total,
         "frontier_token_ratio": frontier_ratio,
+        "small_cost_usd": round(small_cost, 6),
+        "frontier_cost_usd": round(frontier_cost, 6),
+        "total_cost_usd": round(total_cost, 6),
     }
 
 
@@ -153,6 +176,9 @@ class LLMClient:
                     total_tokens=total_tokens,
                     model_name=self.config.name,
                     role=self.config.role,
+                    cost_usd=compute_call_cost_usd(
+                        prompt_tokens, completion_tokens, self.config
+                    ),
                 )
             except Exception as exc:
                 last_exc = exc
@@ -193,6 +219,7 @@ class LLMClient:
             total_tokens=prompt_tokens + completion_tokens,
             model_name=self.config.name,
             role=self.config.role,
+            cost_usd=compute_call_cost_usd(prompt_tokens, completion_tokens, self.config),
         )
 
     def _mock_draft_response(self, prompt_text: str) -> str:
@@ -218,7 +245,6 @@ class LLMClient:
 
         if "def longest_k_distinct" in prompt_text:
             if is_first_worker and not is_frontier:
-                # 模拟小模型遗漏 k == 0 / 空串边界但能通过公开样例的情况
                 return (
                     "```python\n"
                     "def longest_k_distinct(s: str, k: int) -> int:\n"
@@ -281,14 +307,12 @@ class LLMClient:
                 "```"
             )
 
-        # 兼容 LiveCodeBench (`class Solution:`) 题目的离线桩代码
         starter_blocks = _STARTER_BLOCK_RE.findall(prompt_text)
         if starter_blocks and "class Solution:" in starter_blocks[-1]:
             starter = starter_blocks[-1].rstrip()
             return f"```python\n{starter}\n        return None\n```"
 
-        # 兼容 HumanEval 及任意自定义题目的离线桩代码
-        user_only = prompt_text.split("请保持原函数名", 1)[-1]
+        user_only = prompt_text.split("请保持原函数签名", 1)[-1]
         def_idx = user_only.find("def ")
         if def_idx != -1:
             return f"```python\n{user_only[def_idx:].rstrip()}\n    return None\n```"
@@ -301,13 +325,17 @@ class LLMClient:
                 "DECISION: SELECT 0"
             )
         if "def longest_k_distinct" in judge_prompt:
-            return (
-                "边界检查：候选 0 将 best 初始化为 1，在空串与 k=0 时错误；候选 1 边界完整。\n"
-                "DECISION: SELECT 1"
-            )
+            # 若经过去重/剪枝后，查找包含 `if k <= 0` 的候选编号
+            for match in re.finditer(r"\[Candidate (\d+)[^\]]*\]\n```python\n(.*?)```", judge_prompt, re.DOTALL):
+                if "k <= 0" in match.group(2):
+                    return (
+                        f"边界检查：候选 {match.group(1)} 正确处理空串与 k=0 边界。\n"
+                        f"DECISION: SELECT {match.group(1)}"
+                    )
+            return "DECISION: SELECT 1"
         if "def eval_rpn" in judge_prompt:
             return (
-                "边界检查：所有候选均使用 `a // b`，在负数除法时向下取整而非向零截断，需修正为 `int(a / b)`。\n"
+                "边界检查：候选均使用 `a // b`，在负数除法时向下取整而非向零截断，需修正为 `int(a / b)`。\n"
                 "DECISION: PATCH\n"
                 "```python\n"
                 "def eval_rpn(tokens: list[str]) -> int:\n"
@@ -328,4 +356,7 @@ class LLMClient:
                 "    return stack[0]\n"
                 "```"
             )
-        return "DECISION: SELECT 0"
+        # 默认选提示词中列出的第一个候选编号
+        first = re.search(r"\[Candidate (\d+)", judge_prompt)
+        idx = first.group(1) if first else "0"
+        return f"DECISION: SELECT {idx}"

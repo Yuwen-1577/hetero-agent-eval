@@ -1,5 +1,5 @@
 # 模型与运行参数配置模板
-# 实际实验前请复制为 configs/models.yaml，并按所用 API 平台替换 model ID
+# 实际实验前请复制为 configs/models.yaml，并按所用 API 平台替换 model ID 与单价
 # 默认采用云端 OpenAI 兼容接口（同时兼容本地 Ollama：将 SMALL_BASE_URL 设为 http://localhost:11434/v1）
 
 small_models:
@@ -12,6 +12,9 @@ small_models:
     default_api_key: ""
     temperature: 0.2
     max_tokens: 1536
+    # 参考云端 7B 单价（USD / 1M tokens；本地 Ollama 可设为 0.0）
+    input_price_per_1m: 0.08
+    output_price_per_1m: 0.16
 
   - name: deepseek-coder-6.7b
     model: deepseek-ai/deepseek-coder-6.7b-instruct
@@ -22,6 +25,8 @@ small_models:
     default_api_key: ""
     temperature: 0.4
     max_tokens: 1536
+    input_price_per_1m: 0.08
+    output_price_per_1m: 0.16
 
   - name: llama3.1-8b
     model: meta-llama/Meta-Llama-3.1-8B-Instruct
@@ -32,6 +37,8 @@ small_models:
     default_api_key: ""
     temperature: 0.4
     max_tokens: 1536
+    input_price_per_1m: 0.08
+    output_price_per_1m: 0.16
 
 frontier_judge:
   name: frontier-judge
@@ -43,6 +50,9 @@ frontier_judge:
   default_api_key: ""
   temperature: 0.0
   max_tokens: 2048
+  # 参考前沿模型单价（USD / 1M tokens，请按实际选用的模型账单调整）
+  input_price_per_1m: 2.50
+  output_price_per_1m: 10.00
 
 runtime:
   max_workers: 3
@@ -50,3 +60,5 @@ runtime:
   api_timeout_sec: 120.0
   max_retries: 3
   retry_backoff_sec: 2.0
+  # hetero_gated 消融开关：公开断言全部通过且出现去重一致解时是否跳过前沿模型早退
+  gated_fast_exit: false

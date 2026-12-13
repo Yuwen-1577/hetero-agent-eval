@@ -20,6 +20,7 @@ from src.llm_client import LLMClient, LLMResponse, ModelConfig
 from src.pipelines import (
     PipelineOutput,
     generate_small_drafts,
+    run_hetero_gated,
     run_hetero_judge,
     run_multi_small_vote,
     run_single_frontier,
@@ -30,6 +31,7 @@ PIPELINE_CHOICES = (
     "single_small",
     "multi_small_vote",
     "hetero_judge",
+    "hetero_gated",
     "single_frontier",
     "all",
 )
@@ -62,6 +64,8 @@ def build_model_config(raw: dict[str, Any]) -> ModelConfig:
         api_key=str(api_key),
         temperature=float(raw.get("temperature", 0.2)),
         max_tokens=int(raw.get("max_tokens", 1536)),
+        input_price_per_1m=float(raw.get("input_price_per_1m", 0.0)),
+        output_price_per_1m=float(raw.get("output_price_per_1m", 0.0)),
     )
 
 
@@ -159,6 +163,7 @@ def evaluate_pipeline(
     mock: bool,
     resume_path: Path | None = None,
     draft_cache: DraftCache | None = None,
+    fast_exit_override: bool | None = None,
 ) -> Path:
     runtime_cfg = cfg.get("runtime", {})
     max_workers = int(runtime_cfg.get("max_workers", 3))
@@ -166,9 +171,22 @@ def evaluate_pipeline(
     api_timeout_sec = float(runtime_cfg.get("api_timeout_sec", 120.0))
     max_retries = int(runtime_cfg.get("max_retries", 3))
     retry_backoff_sec = float(runtime_cfg.get("retry_backoff_sec", 2.0))
+    gated_fast_exit = (
+        fast_exit_override
+        if fast_exit_override is not None
+        else bool(runtime_cfg.get("gated_fast_exit", False))
+    )
+
+    uses_small = pipeline_name in {
+        "single_small",
+        "multi_small_vote",
+        "hetero_judge",
+        "hetero_gated",
+    }
+    uses_frontier = pipeline_name in {"hetero_judge", "hetero_gated", "single_frontier"}
 
     small_clients: list[LLMClient] = []
-    if pipeline_name in {"single_small", "multi_small_vote", "hetero_judge"}:
+    if uses_small:
         small_cfgs = [build_model_config(item) for item in cfg["small_models"]]
         small_clients = [
             LLMClient(
@@ -182,7 +200,7 @@ def evaluate_pipeline(
         ]
 
     frontier_client: LLMClient | None = None
-    if pipeline_name in {"hetero_judge", "single_frontier"}:
+    if uses_frontier:
         frontier_cfg = build_model_config(cfg["frontier_judge"])
         frontier_client = LLMClient(
             frontier_cfg,
@@ -220,6 +238,7 @@ def evaluate_pipeline(
     total_frontier_tokens = sum(
         int(r["usage"]["frontier_total_tokens"]) for r in existing_records
     )
+    total_cost_usd = sum(float(r["usage"].get("total_cost_usd", 0.0)) for r in existing_records)
 
     mode_tag = "MOCK" if mock else "LIVE"
     resume_note = f" | Resumed: {len(done_ids)} done" if done_ids else ""
@@ -232,11 +251,7 @@ def evaluate_pipeline(
                 continue
 
             cached_drafts: tuple[list[str], list[LLMResponse]] | None = None
-            if draft_cache is not None and pipeline_name in {
-                "single_small",
-                "multi_small_vote",
-                "hetero_judge",
-            }:
+            if draft_cache is not None and uses_small:
                 cached_drafts = draft_cache.get(task_id)
                 if cached_drafts is None:
                     cached_drafts = generate_small_drafts(
@@ -264,6 +279,17 @@ def evaluate_pipeline(
                         frontier_client,
                         max_workers=max_workers,
                         test_timeout_sec=timeout_sec,
+                        cached_drafts=cached_drafts,
+                    )
+                elif pipeline_name == "hetero_gated":
+                    assert frontier_client is not None
+                    pipe_out = run_hetero_gated(
+                        task,
+                        small_clients,
+                        frontier_client,
+                        max_workers=max_workers,
+                        test_timeout_sec=timeout_sec,
+                        fast_exit_on_all_pass=gated_fast_exit,
                         cached_drafts=cached_drafts,
                     )
                 elif pipeline_name == "single_frontier":
@@ -303,6 +329,9 @@ def evaluate_pipeline(
                         "frontier_total_tokens": 0,
                         "total_tokens": 0,
                         "frontier_token_ratio": 0.0,
+                        "small_cost_usd": 0.0,
+                        "frontier_cost_usd": 0.0,
+                        "total_cost_usd": 0.0,
                     },
                     "trace": {},
                     "final_code": "",
@@ -324,7 +353,6 @@ def evaluate_pipeline(
             # 事后离线评估每个小模型候选（仅用于分析 Oracle Pass@K 与附和失误率，推理阶段严格不可见）
             trace = dict(pipe_out.trace)
             candidates = trace.pop("candidates", None)
-            candidate_pass_flags: list[bool] | None = None
             oracle_passed: bool | None = None
             if isinstance(candidates, list) and candidates:
                 candidate_pass_flags = [
@@ -339,8 +367,10 @@ def evaluate_pipeline(
 
             small_tok = int(pipe_out.usage["small_total_tokens"])
             frontier_tok = int(pipe_out.usage["frontier_total_tokens"])
+            task_cost = float(pipe_out.usage.get("total_cost_usd", 0.0))
             total_small_tokens += small_tok
             total_frontier_tokens += frontier_tok
+            total_cost_usd += task_cost
 
             status_str = "PASS" if eval_res.passed else f"FAIL ({eval_res.error_type})"
             extra = ""
@@ -378,10 +408,11 @@ def evaluate_pipeline(
     frontier_ratio = round(total_frontier_tokens / grand_total, 4) if grand_total > 0 else 0.0
     passed_cnt = sum(1 for r in eval_results if r.passed)
 
+    cost_note = f" | Est. Cost = ${total_cost_usd:.4f}" if total_cost_usd > 0 else ""
     print(
         f"Summary [{pipeline_name}]: Pass@1 = {overall_pass:.2%} ({passed_cnt}/{len(eval_results)}) | "
         f"Small Tokens = {total_small_tokens} | Frontier Tokens = {total_frontier_tokens} | "
-        f"Frontier Ratio = {frontier_ratio:.2%}"
+        f"Frontier Ratio = {frontier_ratio:.2%}{cost_note}"
     )
     print(f"Saved JSONL -> {out_file}")
     return out_file
@@ -395,7 +426,7 @@ def parse_args() -> argparse.Namespace:
         "--pipeline",
         choices=PIPELINE_CHOICES,
         default="hetero_judge",
-        help="选择实验路线（all 表示依次运行全部 4 组路线）",
+        help="选择实验路线（all 表示依次运行全部 5 组路线）",
     )
     parser.add_argument(
         "--dataset",
@@ -435,6 +466,11 @@ def parse_args() -> argparse.Namespace:
         help="小模型候选草稿缓存 JSONL 路径（跨路线复用同一批候选草稿，保证对照公平并节省费用）",
     )
     parser.add_argument(
+        "--fast-exit",
+        action="store_true",
+        help="对 hetero_gated 路线开启置信早退门控（覆盖 YAML 中的 gated_fast_exit）",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         help="启用离线桩模式，不请求真实模型接口，用于跑通流水线与单测自检",
@@ -462,7 +498,13 @@ def main() -> None:
         draft_cache = DraftCache(Path(args.draft_cache), worker_names=worker_names)
 
     target_pipelines = (
-        ["single_small", "multi_small_vote", "hetero_judge", "single_frontier"]
+        [
+            "single_small",
+            "multi_small_vote",
+            "hetero_judge",
+            "hetero_gated",
+            "single_frontier",
+        ]
         if args.pipeline == "all"
         else [args.pipeline]
     )
@@ -476,6 +518,7 @@ def main() -> None:
             mock=args.mock,
             resume_path=Path(args.resume) if args.resume else None,
             draft_cache=draft_cache,
+            fast_exit_override=True if args.fast_exit else None,
         )
 
 
